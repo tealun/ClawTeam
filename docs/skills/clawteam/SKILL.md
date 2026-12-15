@@ -1,10 +1,10 @@
 ---
-name: ClawTeam Multi-Agent Coordination
+name: ClawTeam
 description: >
   This skill should be used when the user asks to "create a team", "spawn agents",
   "assign tasks", "coordinate multiple agents", "check team status", "view kanban board",
   "send messages between agents", "manage team tasks", "monitor team progress",
-  or mentions "clawteam", "multi-agent coordination", "team collaboration",
+  or mentions "clawteam", legacy "oh", "multi-agent coordination", "team collaboration",
   "agent inbox", "task board", "spawn worker". This skill should also be triggered
   when the current task is complex enough to benefit from splitting into subtasks
   and delegating to multiple agents — for example when the user asks to "build a
@@ -13,7 +13,7 @@ description: >
   single agent can efficiently handle alone. Provides comprehensive guidance for
   using the ClawTeam CLI to orchestrate multi-agent teams with task management,
   messaging, monitoring, runtime profiles, git context, and recovery tooling.
-version: 0.3.0
+version: 0.3.1
 ---
 
 # ClawTeam Multi-Agent Coordination
@@ -26,16 +26,24 @@ All operations are performed via the `clawteam` CLI. Data is stored in `~/.clawt
 
 ## Installation
 
+Check whether `clawteam` is already available:
+
+```bash
+clawteam --version
+```
+
+If the command is missing, install it and continue:
+
 ```bash
 pip install clawteam
 ```
 
-Requires Python 3.10+. For P2P transport support: `pip install clawteam[p2p]`.
+Requires Python 3.10+. For P2P transport support: `pip install "clawteam[p2p]"`.
 
 ## Prerequisites
 
 - `tmux` installed (default spawn backend)
-- A CLI coding agent such as `claude`, `codex`, `gemini`, `kimi`, or `nanobot`
+- A CLI coding agent such as `claude`, `codex`, `gemini`, `kimi`, `nanobot`, or `openclaw`
 - A git repository for worktree isolation and context features
 - Default dependencies installed if you want the TUI wizard (`clawteam profile wizard`)
 
@@ -54,7 +62,7 @@ Tasks support dependency chains and priorities.
 
 **Context** — Git/worktree-aware context tools for overlap checks, recent changes, and prompt injection.
 
-**Board** — Terminal kanban dashboard plus gource activity visualization.
+**Board** — Team dashboard with kanban tasks, inbox counts, and message history views, plus gource activity visualization.
 
 ## Quick Start
 
@@ -152,6 +160,23 @@ clawteam task wait my-team --agent coordinator
 clawteam --json task wait my-team --timeout 600
 ```
 
+### Worker Loop Protocol
+
+Workers should not stop after completing the initial `--task`. The expected loop is:
+
+```bash
+# 1. Check tasks assigned to you
+clawteam task list my-team --owner worker1
+
+# 2. Finish any pending work, then check for new instructions
+clawteam inbox receive my-team --agent worker1
+
+# 3. If idle, notify the leader and keep monitoring for follow-ups
+clawteam lifecycle idle my-team
+```
+
+Repeat the loop until the leader explicitly shuts the worker down.
+
 ### Git Context and Conflict Checks
 
 ```bash
@@ -187,6 +212,10 @@ Common validated CLIs include:
 - `gemini`
 - `kimi`
 - `nanobot`
+- `openclaw`
+
+OpenClaw worker spawns are normalized automatically. Bare `openclaw` commands are promoted to
+the agent entrypoint and wired with `--local`, `--session-id`, and `--message` as needed.
 
 Configure non-default providers through `profile` + `preset` instead of hardcoding env vars into prompts.
 
@@ -222,11 +251,13 @@ clawteam --json task list my-team --status pending
 - Task status `blocked` is auto-set when `--blocked-by` is specified at creation.
 - Completing a task auto-unblocks tasks that list it in `blockedBy`.
 - Tasks also support `priority`; use `high` for urgent unblockers and production fixes.
+- Workers are expected to keep polling tasks/inbox after the first task instead of exiting immediately.
 - `clawteam spawn` defaults to tmux, git worktree isolation, and skip-permissions.
 - `clawteam launch` also respects `skip_permissions`, so template workers no longer stall on approval prompts.
 - All file writes use atomic tmp+rename to prevent corruption.
 - Identity env vars are set automatically when spawning via `clawteam spawn`.
 - Use `board attach <team>` to watch all agents in a tiled tmux layout.
+- `board show` JSON and the browser board now include message history with member-aware aliases, which is useful for inbox triage and handoffs.
 - Prefer `--profile` for non-default providers/models instead of manually exporting provider env vars.
 - `profile` is the final runtime object; `preset` is a reusable template for generating profiles.
 - For Claude Code on a fresh machine/home, run `clawteam profile doctor claude` once before spawning.

@@ -1,13 +1,17 @@
 """Tests for clawteam.team.mailbox — MailboxManager send/receive/broadcast."""
 
-import fcntl
 import json
+import os
+import socket
+import time
 from pathlib import Path
+
+import pytest
 
 from clawteam.team.mailbox import MailboxManager
 from clawteam.team.manager import TeamManager
 from clawteam.team.models import MessageType, get_data_dir
-from clawteam.transport.file import FileTransport
+from clawteam.transport.file import FileTransport, try_lock
 
 
 @staticmethod
@@ -25,6 +29,12 @@ def _inbox_path(team_name: str, agent_name: str) -> Path:
 
 def _dead_letter_root(team_name: str, agent_name: str) -> Path:
     return get_data_dir() / "teams" / team_name / "dead_letters" / agent_name
+
+
+def _peer_path(team_name: str, agent_name: str) -> Path:
+    peer = get_data_dir() / "teams" / team_name / "peers" / f"{agent_name}.json"
+    peer.parent.mkdir(parents=True, exist_ok=True)
+    return peer
 
 
 class TestSendReceive:
@@ -81,6 +91,11 @@ class TestSendReceive:
         msgs = mb.receive("leader")
         assert msgs[0].type == MessageType.join_request
         assert msgs[0].proposed_name == "worker-1"
+
+    def test_send_rejects_path_traversal_recipient(self, team_name):
+        mb = _make_mailbox(team_name)
+        with pytest.raises(ValueError, match="Invalid recipient name"):
+            mb.send(from_agent="alice", to="../bob", content="nope")
 
 
 class TestPeek:
@@ -322,7 +337,7 @@ class TestReceiveQuarantine:
         )
 
         with consumed.open("rb") as locked_file:
-            fcntl.flock(locked_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try_lock(locked_file)
             assert mb.receive("bob", limit=10) == []
             assert consumed.exists()
 
@@ -347,7 +362,7 @@ class TestReceiveQuarantine:
         )
 
         with consumed.open("rb") as locked_file:
-            fcntl.flock(locked_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try_lock(locked_file)
             assert mb.peek("bob") == []
             assert mb.peek_count("bob") == 0
 
@@ -363,14 +378,14 @@ class TestFileTransport:
         message_files = list(inbox.glob("msg-*.json"))
         assert len(message_files) == 1
 
-        original_rename = Path.rename
+        original_replace = os.replace
 
-        def fake_rename(self, target):
-            if self == message_files[0]:
+        def fake_replace(src, target):
+            if src == str(message_files[0]):
                 raise OSError("claimed by another consumer")
-            return original_rename(self, target)
+            return original_replace(src, target)
 
-        monkeypatch.setattr(Path, "rename", fake_rename)
+        monkeypatch.setattr(os, "replace", fake_replace)
 
         assert transport.fetch("bob", consume=True) == []
         assert len(list(inbox.glob("msg-*.json"))) == 1
@@ -398,6 +413,78 @@ class TestFileTransport:
 
         assert transport.fetch("bob", limit=3, consume=True) == [b"raw-message"]
         assert seen == {"calls": 1, "acks": 1}
+
+        transport.close()
+
+
+class TestP2PLease:
+    def test_remote_peer_addr_uses_fresh_lease_instead_of_local_pid(self, team_name):
+        from clawteam.transport.p2p import P2PTransport
+
+        transport = P2PTransport(team_name)
+        now_ms = int(time.time() * 1000)
+        _peer_path(team_name, "bob").write_text(
+            json.dumps(
+                {
+                    "host": "remote-host",
+                    "port": 43123,
+                    "pid": 999999999,
+                    "heartbeatAtMs": now_ms,
+                    "leaseExpiresAtMs": now_ms + 5000,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert transport._get_peer_addr("bob") == "tcp://remote-host:43123"
+
+        transport.close()
+
+    def test_remote_peer_addr_rejects_stale_lease_even_if_local_pid_is_alive(self, team_name):
+        from clawteam.transport.p2p import P2PTransport
+
+        transport = P2PTransport(team_name)
+        now_ms = int(time.time() * 1000)
+        peer_file = _peer_path(team_name, "bob")
+        peer_file.write_text(
+            json.dumps(
+                {
+                    "host": "remote-host",
+                    "port": 43123,
+                    "pid": os.getpid(),
+                    "heartbeatAtMs": now_ms - 6000,
+                    "leaseExpiresAtMs": now_ms - 1000,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert transport._get_peer_addr("bob") is None
+        assert not peer_file.exists()
+
+        transport.close()
+
+    def test_same_host_peer_addr_keeps_live_pid_even_when_lease_is_stale(self, team_name):
+        from clawteam.transport.p2p import P2PTransport
+
+        transport = P2PTransport(team_name)
+        now_ms = int(time.time() * 1000)
+        peer_file = _peer_path(team_name, "bob")
+        peer_file.write_text(
+            json.dumps(
+                {
+                    "host": socket.gethostname(),
+                    "port": 43123,
+                    "pid": os.getpid(),
+                    "heartbeatAtMs": now_ms - 6000,
+                    "leaseExpiresAtMs": now_ms - 1000,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert transport._get_peer_addr("bob") == f"tcp://{socket.gethostname()}:43123"
+        assert peer_file.exists()
 
         transport.close()
 

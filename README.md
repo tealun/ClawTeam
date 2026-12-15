@@ -29,6 +29,16 @@ Full compatibility with [Claude Code](https://claude.ai/claude-code), [Codex](ht
 
 ---
 
+## 📰 News
+
+**2026-03-18** ClawTeam project launched publicly.
+
+**2026-03-23** ClawTeam `v0.2.0` is released today.
+
+**2026-03** The current baseline includes config management, multi-user workflows, Web UI, P2P transport, and team templates.
+
+---
+
 ## ✨ ClawTeam's Key Features
 
 <table align="center" width="100%">
@@ -114,14 +124,24 @@ Full compatibility with [Claude Code](https://claude.ai/claude-code), [Codex](ht
 
 ---
 
-<p align="center">
-  <video src="https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c" controls muted playsinline width="800">
-    <a href="https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c">Watch the demo video</a>
-  </video>
-</p>
-<p align="center">
-  <a href="https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c">Open the demo video directly</a>
-</p>
+<table align="center" width="100%">
+<tr>
+<td width="50%" align="center" style="vertical-align: top; padding: 10px;">
+
+<strong>v0.1.0</strong>
+
+https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c
+
+</td>
+<td width="50%" align="center" style="vertical-align: top; padding: 10px;">
+
+<strong>v0.2.0</strong>
+
+https://github.com/user-attachments/assets/fd23be91-5cf4-457c-a77e-bac24b76e58f
+
+</td>
+</tr>
+</table>
 
 
 ☝️ Intelligent leader agent orchestrates 8 specialized sub-agents across 8 H100 GPUs, autonomously designing experiments and dynamically reallocating resources based on real-time performance.
@@ -344,16 +364,24 @@ Templates are TOML files — **create your own team archetypes** for any domain.
 ```bash
 pip install clawteam
 
+# Or install into an isolated user venv at ~/.clawteam/.venv
+scripts/install_clawteam.sh
+
 # Or from source
 git clone https://github.com/HKUDS/ClawTeam.git
 cd ClawTeam
 pip install -e .
 
+# Or install this checkout into ~/.clawteam/.venv
+scripts/clawteam_local_install
+
 # Optional: P2P transport (ZeroMQ)
 pip install -e ".[p2p]"
 ```
 
-Requires **Python 3.10+**, **tmux**, and a CLI coding agent (e.g. `claude`, `codex`). Python dependencies: `typer`, `pydantic`, `rich`.
+Requires **Python 3.10+**, **tmux**, and a CLI coding agent (e.g. `claude`, `codex`). The install scripts create/reuse `~/.clawteam/.venv`, link `~/.local/bin/clawteam`, and install/update the bundled `clawteam` skill for detected clients.
+
+Skill install targets are detected from existing config directories, including Claude Code, Codex, Gemini CLI, OpenClaw, OpenCode, Nanobot, Cursor, OpenHarness (`~/.openharness/skills`), and Ohmo (`~/.ohmo/skills`).
 
 All `spawn` examples assume the agent CLI you name is already installed and available on `PATH`.
 
@@ -386,10 +414,22 @@ If the agent CLI does not run correctly by itself, `clawteam spawn` will not fix
 
 ### ⚡ Option 1: Let the Agent Drive (Recommended)
 
-ClawTeam ships with a **Claude Code skill** that auto-activates. Just install and prompt:
+ClawTeam ships with a reusable skill in `skills/clawteam/`.
+
+**Claude Code**
+
+Install the skill into `~/.claude/skills/clawteam`, then prompt:
 
 ```
 "Build a web app. Use clawteam to split the work across multiple agents."
+```
+
+**Codex**
+
+Install the same skill into `$CODEX_HOME/skills/clawteam` (typically `~/.codex/skills/clawteam`), then prompt:
+
+```
+Use $clawteam to split this task across multiple agents and coordinate the team to completion.
 ```
 
 The agent will automatically create a team, spawn workers, assign tasks, and coordinate — using `clawteam` CLI commands under the hood.
@@ -427,6 +467,10 @@ clawteam preset show moonshot-cn
 # Generate a reusable runtime profile from a preset
 clawteam preset generate-profile moonshot-cn claude --name claude-kimi
 
+# MiniMax (M2.7) — global or China endpoint
+clawteam preset generate-profile minimax-global claude --name claude-minimax
+clawteam preset generate-profile minimax-cn claude --name claude-minimax-cn
+
 # Or use the interactive TUI
 clawteam profile wizard
 
@@ -435,6 +479,7 @@ clawteam profile doctor claude
 
 # Smoke-test the profile before spawning workers
 MOONSHOT_API_KEY=... clawteam profile test claude-kimi
+MINIMAX_API_KEY=... clawteam profile test claude-minimax
 ```
 
 Rules of thumb:
@@ -505,7 +550,7 @@ All examples below assume the corresponding CLI already runs standalone on your 
 | [Cursor](https://cursor.com) | `clawteam spawn subprocess cursor --team ...` | 🔮 Experimental |
 | Custom scripts | `clawteam spawn subprocess python --team ...` | ✅ Full support |
 
-For provider-aware setups such as Claude Code via Moonshot Kimi or Gemini via
+For provider-aware setups such as Claude Code via Moonshot Kimi, MiniMax, or Gemini via
 Vertex, use `profile` + `preset` and then spawn with `--profile`.
 
 ---
@@ -569,7 +614,7 @@ Vertex, use `profile` + `preset` and then spawn with `--profile`.
 | 🌐 **Cross-Machine** | Shared filesystem (NFS/SSHFS) or P2P transport for distributed teams |
 | 👥 **Multi-User** | Namespace agents by user — multiple humans can share a team |
 | ⚙️ **Configuration** | Persistent config: env var > config file > default priority |
-| 🔌 **Claude Code Skill** | Auto-triggers when users ask about multi-agent coordination |
+| 🔌 **Agent Skill** | Reusable skill entry for Claude Code and Codex workflows |
 
 ---
 
@@ -668,6 +713,9 @@ clawteam config health
 | `default_backend` | `CLAWTEAM_DEFAULT_BACKEND` | `tmux` | `tmux` or `subprocess` |
 | `skip_permissions` | `CLAWTEAM_SKIP_PERMISSIONS` | `true` | Auto-approve agent tools |
 
+Legacy aliases:
+`OH_*` env vars are still accepted for compatibility, but new docs and examples use `CLAWTEAM_*`.
+
 </details>
 
 ---
@@ -736,6 +784,16 @@ All state lives in `~/.clawteam/` as JSON files. No database, no server, no clou
 | **Phase 3** | v0.6 | Agent Marketplace — discover and reuse community agent templates | 💡 Exploring |
 | **Phase 4** | v0.7 | Adaptive Scheduling — dynamically reassign tasks based on agent performance | 💡 Exploring |
 | **Phase 5** | v1.0 | Production-grade — auth, permissions, audit logs | 💡 Exploring |
+
+### Milestones
+
+| Milestone | Status | Notes |
+|---|---|---|
+| v0.1.x | ✅ Shipped | Core CLI, team/task/inbox flows, board, templates, packaging. |
+| v0.2.0 | ✅ Released | Stabilization, docs refresh, spawn/workspace fixes, and release packaging. |
+| v0.3 | 📍 Roadmap baseline | File + P2P transport, Web UI, multi-user workflow, team templates. |
+
+For the longer-term plan, see [ROADMAP.md](ROADMAP.md).
 
 ---
 

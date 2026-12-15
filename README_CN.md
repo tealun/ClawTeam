@@ -23,22 +23,44 @@
 
 **一行命令**：给 Agent 一个目标，它自动组建团队完成任务。支持 [Claude Code](https://claude.ai/claude-code)、[Codex](https://openai.com/codex)、[OpenClaw](https://github.com/openclaw/openclaw)、[nanobot](https://github.com/HKUDS/nanobot)、[Cursor](https://cursor.com) 及任意 CLI Agent。&nbsp;&nbsp;[**English**](README.md)
 
-<p align="center">
-  <img src="assets/teaser.png" alt="ClawTeam - Agent 群体智能" width="800">
-</p>
+---
+
+## 📰 News
+
+**2026-03-18** ClawTeam 项目正式公开发布。
+
+**2026-03-23** ClawTeam `v0.2.0` 今日发布。
+
+**2026-03** 当前能力基线已包含配置管理、多用户协作、Web UI、P2P 传输与团队模板。
 
 ---
 
-<p align="center">
-  <video src="https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c" controls muted playsinline width="800">
-    <a href="https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c">观看演示视频</a>
-  </video>
-</p>
-<p align="center">
-  <a href="https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c">直接打开演示视频</a>
-</p>
+<table align="center" width="100%">
+<tr>
+<td width="50%" align="center" style="vertical-align: top; padding: 10px;">
 
-*☝️ 一个 Leader Claude Agent 在 8 块 H100 GPU 上自主创建 8 个子 Agent，分配实验方向，监控进度，交叉融合发现，并及时纠正无效方向 —— 全程无人干预。*
+<strong>v0.1.0</strong>
+
+https://github.com/user-attachments/assets/7e2f0ecd-8fe3-4970-90ac-5c9669ff060c
+
+</td>
+<td width="50%" align="center" style="vertical-align: top; padding: 10px;">
+
+<strong>v0.2.0</strong>
+
+https://github.com/user-attachments/assets/fd23be91-5cf4-457c-a77e-bac24b76e58f
+
+</td>
+</tr>
+</table>
+
+☝️ 智能 Leader Agent 在 8 块 H100 GPU 上编排 8 个专职子 Agent，自主设计实验，并根据实时表现动态重分配资源。
+
+🧠 系统会在团队之间汇总突破、持续调整策略，实现无需人工介入的研究自动化。
+
+<p align="center">
+  <img src="assets/teaser.png" alt="ClawTeam - Agent 群体智能" width="800">
+</p>
 
 ---
 
@@ -333,10 +355,22 @@ nanobot --help
 
 ### ⚡ 方式一：让 Agent 驱动（推荐）
 
-ClawTeam 内置 **Claude Code 技能**，安装后自动激活。直接告诉你的 Agent：
+ClawTeam 自带一个可复用的 skill，位于 `skills/clawteam/`。
+
+**Claude Code**
+
+把这个 skill 安装到 `~/.claude/skills/clawteam`，然后直接告诉你的 Agent：
 
 ```
 "帮我做一个 Web 应用。用 clawteam 把工作拆分给多个 Agent。"
+```
+
+**Codex**
+
+把同一个 skill 安装到 `$CODEX_HOME/skills/clawteam`（通常是 `~/.codex/skills/clawteam`），然后提示：
+
+```
+用 $clawteam 把这个任务拆成多 Agent 团队，协调执行直到完成。
 ```
 
 Agent 会自动使用 `clawteam` 命令创建团队、启动 Worker、分配任务、协调工作。
@@ -373,6 +407,10 @@ clawteam preset show moonshot-cn
 # 从 preset 生成可复用的 runtime profile
 clawteam preset generate-profile moonshot-cn claude --name claude-kimi
 
+# MiniMax（M2.7）— 国际或国内端点
+clawteam preset generate-profile minimax-global claude --name claude-minimax
+clawteam preset generate-profile minimax-cn claude --name claude-minimax-cn
+
 # 或使用交互式 TUI
 clawteam profile wizard
 
@@ -381,6 +419,7 @@ clawteam profile doctor claude
 
 # 在真正 spawn 之前先做 smoke test
 MOONSHOT_API_KEY=... clawteam profile test claude-kimi
+MINIMAX_API_KEY=... clawteam profile test claude-minimax
 ```
 
 可以这样理解：
@@ -447,7 +486,7 @@ clawteam spawn subprocess <your-agent> --team my-team --agent-name test --task "
 | [Cursor](https://cursor.com) | `clawteam spawn subprocess cursor --team ...` | 🔮 实验性 |
 | 自定义脚本 | `clawteam spawn subprocess python --team ...` | ✅ 完全支持 |
 
-像 “Claude Code 走 Moonshot Kimi” 或 “Gemini 走 Vertex” 这类 provider-aware 场景，
+像 “Claude Code 走 Moonshot Kimi”、”Claude Code 走 MiniMax” 或 “Gemini 走 Vertex” 这类 provider-aware 场景，
 推荐先用 `profile` + `preset` 配好，再通过 `--profile` 启动。
 
 ---
@@ -509,6 +548,14 @@ clawteam spawn subprocess <your-agent> --team my-team --agent-name test --task "
 | **Phase 3** | v0.6 | Agent 市场 —— 发现和复用社区 Agent 模板 | 💡 规划中 |
 | **Phase 4** | v0.7 | 自适应调度 —— 根据 Agent 性能动态调整任务分配 | 💡 规划中 |
 | **Phase 5** | v1.0 | 生产级稳定版 —— 认证、权限、审计日志 | 💡 规划中 |
+
+### Milestones
+
+| 里程碑 | 状态 | 说明 |
+|---|---|---|
+| v0.1.x | ✅ 已发布 | 核心 CLI、团队/任务/消息流、看板、模板、打包发布。 |
+| v0.2.0 | ✅ 已发布 | 稳定性修复、文档升级、spawn/workspace 修复与 release 打包。 |
+| v0.3 | 📍 路线基线 | 文件传输 + P2P、Web UI、多用户工作流、团队模板。 |
 
 ---
 

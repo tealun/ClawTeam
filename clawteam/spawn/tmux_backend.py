@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,11 +18,18 @@ from clawteam.spawn.adapters import (
     is_kimi_command,
     is_nanobot_command,
     is_opencode_command,
+    is_pi_command,
     is_qwen_command,
 )
 from clawteam.spawn.base import SpawnBackend
 from clawteam.spawn.cli_env import build_spawn_path, resolve_clawteam_executable
 from clawteam.spawn.command_validation import validate_spawn_command
+from clawteam.spawn.keepalive import build_keepalive_shell_command, build_resume_command
+from clawteam.spawn.runtime_notification import render_runtime_notification
+from clawteam.spawn.session_capture import persist_spawned_session, prepare_session_capture
+from clawteam.team.models import get_data_dir
+
+_SHELL_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class TmuxBackend(SpawnBackend):
@@ -46,6 +54,9 @@ class TmuxBackend(SpawnBackend):
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         skip_permissions: bool = False,
+        system_prompt: str | None = None,
+        is_leader: bool = False,
+        keepalive: bool = False,
     ) -> str:
         if not shutil.which("tmux"):
             return "Error: tmux not installed"
@@ -53,12 +64,18 @@ class TmuxBackend(SpawnBackend):
         session_name = f"clawteam-{team_name}"
         clawteam_bin = resolve_clawteam_executable()
         env_vars = os.environ.copy()
+        # Interactive CLIs like Codex refuse to start when TERM=dumb is inherited
+        # from a non-interactive shell. tmux provides a real terminal, so we
+        # normalize TERM to a sensible value before exporting it into the pane.
+        if env_vars.get("TERM", "").lower() == "dumb":
+            env_vars["TERM"] = "xterm-256color"
+        env_vars.setdefault("CLAWTEAM_DATA_DIR", str(get_data_dir()))
         env_vars.update({
             "CLAWTEAM_AGENT_ID": agent_id,
             "CLAWTEAM_AGENT_NAME": agent_name,
             "CLAWTEAM_AGENT_TYPE": agent_type,
             "CLAWTEAM_TEAM_NAME": team_name,
-            "CLAWTEAM_AGENT_LEADER": "0",
+            "CLAWTEAM_AGENT_LEADER": "1" if is_leader else "0",
         })
         if cwd:
             env_vars["CLAWTEAM_WORKSPACE_DIR"] = cwd
@@ -70,38 +87,87 @@ class TmuxBackend(SpawnBackend):
         if os.path.isabs(clawteam_bin):
             env_vars.setdefault("CLAWTEAM_BIN", clawteam_bin)
 
-        prepared = self._adapter.prepare_command(
+        session_capture = prepare_session_capture(
             command,
+            team_name=team_name,
+            agent_name=agent_name,
+            cwd=cwd,
+            prompt=prompt,
+        )
+        prepared = self._adapter.prepare_command(
+            session_capture.command,
             prompt=prompt,
             cwd=cwd,
             skip_permissions=skip_permissions,
+            agent_name=agent_name,
             interactive=True,
+            container_env=env_vars,
         )
         normalized_command = prepared.normalized_command
         validation_command = normalized_command
         final_command = list(prepared.final_command)
         post_launch_prompt = prepared.post_launch_prompt
+        if system_prompt and (is_claude_command(normalized_command) or is_pi_command(normalized_command)):
+            insert_at = final_command.index("-p") if "-p" in final_command else len(final_command)
+            final_command[insert_at:insert_at] = ["--append-system-prompt", system_prompt]
+        resume_base = build_resume_command(normalized_command)
+        resume_command: list[str] = []
+        if resume_base:
+            resume_prepared = self._adapter.prepare_command(
+                resume_base,
+                cwd=cwd,
+                skip_permissions=skip_permissions,
+                agent_name=agent_name,
+                interactive=True,
+                container_env=env_vars,
+            )
+            resume_command = list(resume_prepared.final_command)
+            if system_prompt and (
+                is_claude_command(resume_prepared.normalized_command)
+                or is_pi_command(resume_prepared.normalized_command)
+            ):
+                insert_at = resume_command.index("-p") if "-p" in resume_command else len(resume_command)
+                resume_command[insert_at:insert_at] = ["--append-system-prompt", system_prompt]
 
         command_error = validate_spawn_command(validation_command, path=env_vars["PATH"], cwd=cwd)
         if command_error:
             return command_error
 
-        export_str = "; ".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars.items())
+        # tmux launches the command through a shell, so only shell-safe
+        # environment names can be exported. The current host environment on
+        # WSL includes names like `PROGRAMFILES(X86)`, which would abort the
+        # shell before the pane becomes observable.
+        export_vars = {k: v for k, v in env_vars.items() if _SHELL_ENV_KEY_RE.fullmatch(k)}
 
-        cmd_str = " ".join(shlex.quote(c) for c in final_command)
-        # Append on-exit hook: runs immediately when agent process exits
-        exit_cmd = shlex.quote(clawteam_bin) if os.path.isabs(clawteam_bin) else "clawteam"
-        exit_hook = (
-            f"{exit_cmd} lifecycle on-exit --team {shlex.quote(team_name)} "
-            f"--agent {shlex.quote(agent_name)}"
+        # Write env vars to a temp file and source it to avoid exceeding
+        # tmux's command-length limit (~16k chars).  The file is deliberately
+        # NOT deleted here — the sourcing shell needs it at startup.  A
+        # self-cleanup line inside the file removes it after it has been read.
+        env_file = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".env.sh", delete=False, prefix="clawteam-env-"
+        )
+        for k, v in export_vars.items():
+            env_file.write(f"export {k}={shlex.quote(v)}\n")
+        # Self-cleanup: remove the env file after sourcing
+        env_file.write(f"rm -f {shlex.quote(env_file.name)}\n")
+        env_file.close()
+        env_source_cmd = f". {shlex.quote(env_file.name)}"
+
+        wrapped_cmd = build_keepalive_shell_command(
+            final_command,
+            resume_command=resume_command,
+            clawteam_bin=clawteam_bin if os.path.isabs(clawteam_bin) else "clawteam",
+            team_name=team_name,
+            agent_name=agent_name,
+            keepalive=keepalive,
         )
         # Unset Claude nesting-detection env vars so spawned claude agents
         # don't refuse to start when the leader is itself a claude session.
         unset_clause = "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION 2>/dev/null; "
         if cwd:
-            full_cmd = f"{unset_clause}{export_str}; cd {shlex.quote(cwd)} && {cmd_str}; {exit_hook}"
+            full_cmd = f"{unset_clause}{env_source_cmd}; cd {shlex.quote(cwd)} && {wrapped_cmd}"
         else:
-            full_cmd = f"{unset_clause}{export_str}; {cmd_str}; {exit_hook}"
+            full_cmd = f"{unset_clause}{env_source_cmd}; {wrapped_cmd}"
 
         # Check if tmux session exists
         check = subprocess.run(
@@ -129,26 +195,63 @@ class TmuxBackend(SpawnBackend):
             stderr = launch.stderr.decode() if isinstance(launch.stderr, bytes) else launch.stderr
             return f"Error: failed to launch tmux session: {(stderr or '').strip()}"
 
-        # Detect commands that die before the session becomes observable.
-        time.sleep(0.3)
-        pane_check = subprocess.run(
-            ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
-            capture_output=True,
-            text=True,
-        )
-        if pane_check.returncode != 0 or not pane_check.stdout.strip():
-            return (
-                f"Error: agent command '{normalized_command[0]}' exited immediately after launch. "
-                "Verify the CLI works standalone before using it with clawteam spawn."
+        # Keep leader pane alive even if the agent process exits, so it can be
+        # re-activated or inspected later.
+        if is_leader:
+            subprocess.run(
+                ["tmux", "set-option", "-t", target, "remain-on-exit", "on"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
 
-        _confirm_workspace_trust_if_prompted(target, normalized_command)
+        # Set tmux native hooks for reliable lifecycle management
+        clawteam_cmd = shlex.quote(clawteam_bin) if os.path.isabs(clawteam_bin) else "clawteam"
+        _exit_hook_cmd = (
+            f"{clawteam_cmd} lifecycle on-exit --team {shlex.quote(team_name)} "
+            f"--agent {shlex.quote(agent_name)}"
+        )
+        _crash_hook_cmd = (
+            f"{clawteam_cmd} lifecycle on-crash --team {shlex.quote(team_name)} "
+            f"--agent {shlex.quote(agent_name)}"
+        )
+        subprocess.run(
+            ["tmux", "set-hook", "-t", target, "pane-exited",
+             f"run-shell '{_exit_hook_cmd}'"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["tmux", "set-hook", "-t", target, "pane-died",
+             f"run-shell '{_crash_hook_cmd}'"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
 
-        # Send the prompt as input to interactive sessions when needed
-        if prompt:
-            from clawteam.config import load_config
+        from clawteam.config import load_config
 
-            cfg = load_config()
+        cfg = load_config()
+        pane_ready_timeout = min(cfg.spawn_ready_timeout, max(4.0, cfg.spawn_prompt_delay + 2.0))
+        if not _wait_for_tmux_pane(
+            target,
+            timeout_seconds=pane_ready_timeout,
+            poll_interval_seconds=0.2,
+        ):
+            return (
+                f"Error: tmux pane for '{normalized_command[0]}' did not become visible "
+                f"within {pane_ready_timeout:.1f}s. Verify the CLI works standalone before "
+                "using it with clawteam spawn."
+            )
+
+        _confirm_workspace_trust_if_prompted(
+            target,
+            normalized_command,
+            timeout_seconds=cfg.spawn_ready_timeout,
+        )
+
+        if post_launch_prompt and is_codex_command(normalized_command):
+            _dismiss_codex_update_prompt_if_present(
+                target,
+                normalized_command,
+                timeout_seconds=pane_ready_timeout,
+                poll_interval_seconds=0.2,
+            )
 
         if post_launch_prompt:
             _wait_for_cli_ready(
@@ -203,6 +306,26 @@ class TmuxBackend(SpawnBackend):
             pid=pane_pid,
             command=list(final_command),
         )
+        persist_spawned_session(
+            session_capture,
+            team_name=team_name,
+            agent_name=agent_name,
+            command=list(final_command),
+        )
+
+        # Emit AfterWorkerSpawn event
+        try:
+            from clawteam.events.global_bus import get_event_bus
+            from clawteam.events.types import AfterWorkerSpawn
+            get_event_bus().emit_async(AfterWorkerSpawn(
+                team_name=team_name,
+                agent_name=agent_name,
+                agent_id=agent_id,
+                backend="tmux",
+                target=target,
+            ))
+        except Exception:
+            pass
 
         return f"Agent '{agent_name}' spawned in tmux ({target})"
 
@@ -211,6 +334,31 @@ class TmuxBackend(SpawnBackend):
             {"name": name, "target": target, "backend": "tmux"}
             for name, target in self._agents.items()
         ]
+
+    def inject_runtime_message(self, team: str, agent_name: str, envelope) -> tuple[bool, str]:
+        """Best-effort runtime injection into an existing tmux agent pane."""
+        if not shutil.which("tmux"):
+            return False, "tmux not installed"
+
+        target = f"{self.session_name(team)}:{agent_name}"
+        probe = subprocess.run(
+            ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0 or not probe.stdout.strip():
+            return False, f"tmux target '{target}' not found"
+
+        try:
+            _inject_prompt_via_buffer(
+                target,
+                agent_name,
+                render_runtime_notification(envelope),
+            )
+        except Exception as exc:
+            return False, f"runtime injection failed for '{target}': {exc}"
+
+        return True, f"Injected runtime notification into {target}"
 
     @staticmethod
     def session_name(team_name: str) -> str:
@@ -290,12 +438,12 @@ def _confirm_workspace_trust_if_prompted(
     timeout_seconds: float = 5.0,
     poll_interval_seconds: float = 0.2,
 ) -> bool:
-    """Acknowledge first-run workspace trust prompts for interactive CLIs.
+    """Acknowledge startup confirmation prompts for interactive CLIs.
 
     Claude Code and Codex can stop at a directory trust prompt when launched in
-    a fresh git worktree. Detect that specific screen before any prompt
-    injection and accept it with a single Enter so the interactive TUI remains
-    intact.
+    a fresh git worktree. Claude can also pause on a confirmation dialog when
+    `--dangerously-skip-permissions` is enabled. Detect these screens before
+    any prompt injection so the interactive TUI remains intact.
     """
     if not (is_claude_command(command) or is_codex_command(command) or is_gemini_command(command)):
         return False
@@ -308,7 +456,22 @@ def _confirm_workspace_trust_if_prompted(
             text=True,
         )
         pane_text = pane.stdout.lower() if pane.returncode == 0 else ""
-        if _looks_like_workspace_trust_prompt(command, pane_text):
+        action = _startup_prompt_action(command, pane_text)
+        if action == "enter":
+            subprocess.run(
+                ["tmux", "send-keys", "-t", target, "Enter"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            time.sleep(0.5)
+            return True
+        if action == "down-enter":
+            subprocess.run(
+                ["tmux", "send-keys", "-t", target, "-l", "\x1b[B"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            time.sleep(0.2)
             subprocess.run(
                 ["tmux", "send-keys", "-t", target, "Enter"],
                 stdout=subprocess.PIPE,
@@ -317,6 +480,35 @@ def _confirm_workspace_trust_if_prompted(
             time.sleep(0.5)
             return True
 
+        time.sleep(poll_interval_seconds)
+
+    return False
+
+
+def _startup_prompt_action(command: list[str], pane_text: str) -> str | None:
+    """Return the key action needed to dismiss a startup confirmation prompt."""
+    if _looks_like_claude_skip_permissions_prompt(command, pane_text):
+        return "down-enter"
+    if _looks_like_workspace_trust_prompt(command, pane_text):
+        return "enter"
+    return None
+
+
+def _wait_for_tmux_pane(
+    target: str,
+    timeout_seconds: float = 5.0,
+    poll_interval_seconds: float = 0.2,
+) -> bool:
+    """Poll tmux until the target pane exists and is observable."""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        pane = subprocess.run(
+            ["tmux", "list-panes", "-t", target, "-F", "#{pane_id}"],
+            capture_output=True,
+            text=True,
+        )
+        if pane.returncode == 0 and pane.stdout.strip():
+            return True
         time.sleep(poll_interval_seconds)
 
     return False
@@ -340,6 +532,68 @@ def _looks_like_workspace_trust_prompt(command: list[str], pane_text: str) -> bo
 
     if is_gemini_command(command):
         return "trust folder" in pane_text or "trust parent folder" in pane_text
+
+    return False
+
+
+def _looks_like_claude_skip_permissions_prompt(command: list[str], pane_text: str) -> bool:
+    """Return True when Claude is waiting for the dangerous-permissions confirmation."""
+    if not pane_text or not is_claude_command(command):
+        return False
+
+    has_accept_choice = "yes, i accept" in pane_text
+    has_permissions_warning = (
+        "dangerously-skip-permissions" in pane_text
+        or "skip permissions" in pane_text
+        or "permission" in pane_text
+        or "approval" in pane_text
+    )
+    return has_accept_choice and has_permissions_warning
+
+
+def _looks_like_codex_update_prompt(pane_text: str) -> bool:
+    """Return True when Codex is showing the update gate before the main TUI."""
+    if not pane_text:
+        return False
+
+    return (
+        "update available" in pane_text
+        and "press enter to continue" in pane_text
+        and ("update now" in pane_text or "skip until next version" in pane_text)
+    )
+
+
+def _dismiss_codex_update_prompt_if_present(
+    target: str,
+    command: list[str],
+    timeout_seconds: float = 5.0,
+    poll_interval_seconds: float = 0.2,
+) -> bool:
+    """Dismiss the Codex update gate if it is blocking the interactive UI."""
+    if not is_codex_command(command):
+        return False
+
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        pane = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", target],
+            capture_output=True,
+            text=True,
+        )
+        pane_text = pane.stdout.lower() if pane.returncode == 0 else ""
+        if _looks_like_codex_update_prompt(pane_text):
+            subprocess.run(
+                ["tmux", "send-keys", "-t", target, "Enter"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            time.sleep(0.5)
+            return True
+
+        if pane_text and "openai codex" in pane_text:
+            return False
+
+        time.sleep(poll_interval_seconds)
 
     return False
 
